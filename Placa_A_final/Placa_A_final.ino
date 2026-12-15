@@ -1,4 +1,4 @@
-// SmartPark - Sensores ultrassónicos + LCD 16x2 (I2C) + pag WEB no tele + envio para a placa B
+// SmartPark - Sensores ultrassónicos + LCD 16x2 (I2C) + pag WEB no tele + envio para a placa B + cancela (servo)
 // Projeto I
 // LCD Keyestudio LCM1602 com módulo I2C (só 4 fios: GND, VCC, SDA, SCL)
 // Biblioteca: "LiquidCrystal I2C" (Frank de Brabander) - instalar no Library Manager
@@ -12,6 +12,7 @@
 
 #define NUM_LUGARES 4
 #define DIST_OCUPADO 5   // abaixo disto há carro (ajustar na maquete)
+#define LEITURAS_PARA_MUDAR 3   // um lugar só muda de estado depois de 3 medições seguidas iguais
 
 // pinos I2C do LCD (no ESP32-C6 podemos escolher quaisquer GPIO livres)
 #define LCD_SDA 6
@@ -20,9 +21,35 @@
 // endereço I2C do LCD (normalmente 0x27; se não aparecer nada, experimentar 0x3F)
 #define LCD_ENDERECO 0x27
 
+// --- LCD INVERTIDO --- true = o LCD está montado de pernas para o ar na maquete
+// O código escreve da direita para a esquerda, troca as linhas e desenha as letras
+// rodadas 180° (o LCD só deixa criar 8 letras próprias, por isso os textos são curtos)
+#define LCD_INVERTIDO true
+// Com o LCD invertido, o ecrã alterna entre "SMARTPARK" e os lugares livres
+#define TEMPO_ECRA 3000   // ms que cada ecrã fica no LCD
+
 // --- PLACA B --- UART para a placa B: a A só envia, pelo GPIO 5 (liga ao GPIO 16 da B)
 #define UART_TX_B 5
 #define INTERVALO_ENVIO_B 500   // envia o estado dos lugares de 500 em 500 ms
+
+// --- CANCELA --- servo de rotação contínua (360°) da cancela à entrada do parque
+// Este servo não vai para um ângulo: roda para um lado ou para o outro, ou para.
+// Por isso a cancela mexe-se aos "passinhos": roda TEMPO_PASSO ms, para PAUSA_PASSO ms, e repete.
+// Ao ligar a placa, a cancela tem de estar LEVANTADA (aberta).
+// Para acertar: no Serial Monitor escrever f (desce 1 passo) ou a (sobe 1 passo) e contar.
+#define PINO_SERVO 0    // GPIO 0 (a C6 DevKitC-1 não tem o 11 de fora; o 9 é o botão BOOT)
+#define PARADO      1500   // impulso em que ESTE servo fica parado (afinar: 1480 a 1520)
+#define VELOCIDADE  150    // quanto mais longe de 1500, mais rápido roda (se não mexer, subir para 200)
+#define TEMPO_PASSO 60     // ms que o servo roda em cada passinho
+#define PAUSA_PASSO 50     // ms parado entre passinhos (mais pequeno = mais rápido; não mexe na posição)
+#define PASSOS_FECHAR 10.5 // nº de passinhos para DESCER a cancela (contados com o f no Serial Monitor)
+#define PASSOS_ABRIR  12   // nº de passinhos para SUBIR a cancela (contados com o a no Serial Monitor)
+// Atenção: se mudarem a VELOCIDADE ou o TEMPO_PASSO, os passos têm de ser contados outra vez
+// São dois valores separados porque o servo costuma rodar mais depressa para um lado
+
+// true = ao ligar a placa, faz um teste do servo (parar / um lado / parar / outro lado)
+// Depois de vermos que funciona, mudar para false
+#define TESTE_SERVO false
 
 // --- WEB --- nome e palavra-passe da rede que a ESP32 cria (mínimo 8 caracteres)
 #define NOME_REDE "SmartPark"
@@ -43,6 +70,7 @@ int echoPins[NUM_LUGARES] = {19, 21, 23, 3};
 
 long distancias[NUM_LUGARES];   // última distância de cada lugar
 bool ocupado[NUM_LUGARES];      // true = ocupado, false = livre
+int contagem[NUM_LUGARES];      // quantas medições seguidas já discordam do estado atual
 
 int sensorAtual = 0;            // qual o sensor que vamos medir a seguir
 unsigned long ultimaLeitura = 0;
@@ -50,6 +78,13 @@ int ultimosLivres = -1;         // último valor mostrado no LCD
 
 // --- PLACA B --- última vez que enviámos o estado para a placa B
 unsigned long ultimoEnvioB = 0;
+
+// --- CANCELA --- estado atual da cancela
+bool cancelaFechada = false;
+
+// --- LCD INVERTIDO --- que ecrã está no LCD e quando foi a última troca
+bool ecraTitulo = false;           // true = "SMARTPARK", false = lugares livres
+unsigned long ultimaTrocaEcra = 0;
 
 // --- WEB --- histórico dos lugares livres (o mais antigo na posição 0, o mais recente no fim)
 // -1 quer dizer "ainda não há valor" (logo a seguir a ligar a placa)
@@ -303,10 +338,271 @@ long medirDistancia(int trig, int echo) {
   return duracao / 58;
 }
 
+// --- CANCELA --- manda ao servo um impulso com esta largura (em microssegundos)
+// O servo recebe um impulso 50 vezes por segundo (50 Hz = período de 20 ms).
+// Com resolução de 14 bits, os 20 ms valem 16384, por isso: duty = impulso * 16384 / 20000
+void impulsoServo(int microssegundos) {
+  ledcWrite(PINO_SERVO, (long)microssegundos * 16384 / 20000);
+}
+
+// --- CANCELA --- para o servo: manda sempre o impulso de PARADO
+// (este servo, sem impulso, continua a rodar com a última ordem; por isso
+//  tem de receber sempre o impulso de "parado")
+void pararServo() {
+  impulsoServo(PARADO);
+}
+
+// --- CANCELA --- um passinho: roda durante tempoRodar ms para um lado e para
+// (um passo normal é TEMPO_PASSO; meio passo é metade desse tempo)
+void passoServo(bool fechar, int tempoRodar) {
+  if (fechar) {
+    impulsoServo(PARADO + VELOCIDADE);
+  } else {
+    impulsoServo(PARADO - VELOCIDADE);
+  }
+  delay(tempoRodar);
+  pararServo();
+  delay(PAUSA_PASSO);
+}
+
+// --- CANCELA --- desce (fechar) ou sobe (abrir) a cancela, passinho a passinho
+void rodarCancela(bool fechar) {
+  float passos;
+  if (fechar) {
+    passos = PASSOS_FECHAR;
+    Serial.print("Servo: a FECHAR, passos: ");
+  } else {
+    passos = PASSOS_ABRIR;
+    Serial.print("Servo: a ABRIR, passos: ");
+  }
+  Serial.println(passos);
+
+  // primeiro os passos inteiros (ex.: 10 de 10.5)...
+  int inteiros = (int)passos;
+  for (int i = 0; i < inteiros; i++) {
+    passoServo(fechar, TEMPO_PASSO);
+  }
+  // ...depois o bocado que sobra (ex.: 0.5 -> meio passo = metade do tempo a rodar)
+  float resto = passos - inteiros;
+  if (resto > 0) {
+    passoServo(fechar, TEMPO_PASSO * resto);
+  }
+  Serial.println("Servo: parado");
+}
+
+// --- CANCELA --- comandos pelo Serial Monitor para acertar a cancela à mão:
+// f = desce 1 passinho, a = sobe 1 passinho (conta quantos são precisos)
+int passosManuais = 0;   // + = passos a descer, - = passos a subir
+
+void comandosServo() {
+  if (Serial.available() == 0) return;
+  char c = Serial.read();
+
+  if (c == 'f') {
+    passoServo(true, TEMPO_PASSO);
+    passosManuais++;
+  }
+  else if (c == 'a') {
+    passoServo(false, TEMPO_PASSO);
+    passosManuais--;
+  }
+  else {
+    return;   // ignora o Enter e outras teclas
+  }
+  Serial.print("Passos dados (f = +1, a = -1): ");
+  Serial.println(passosManuais);
+}
+
+// --- CANCELA --- teste do servo ao ligar a placa (só se TESTE_SERVO for true)
+// Serve para ver se o servo é de 360° e para que lado roda cada impulso
+void testarServo() {
+  Serial.println("=== TESTE DO SERVO ===");
+
+  Serial.print("1) ");
+  Serial.print(PARADO);
+  Serial.println(" us -> devia ficar PARADO (se rodar devagar, afinar PARADO)");
+  impulsoServo(PARADO);
+  delay(3000);
+
+  Serial.print("2) ");
+  Serial.print(PARADO + VELOCIDADE);
+  Serial.println(" us -> devia rodar para o lado de FECHAR");
+  impulsoServo(PARADO + VELOCIDADE);
+  delay(TEMPO_PASSO);
+
+  Serial.println("3) PARADO -> devia ficar PARADO");
+  impulsoServo(PARADO);
+  delay(3000);
+
+  Serial.print("4) ");
+  Serial.print(PARADO - VELOCIDADE);
+  Serial.println(" us -> devia rodar para o lado de ABRIR");
+  impulsoServo(PARADO - VELOCIDADE);
+  delay(TEMPO_PASSO);
+
+  Serial.println("5) PARADO -> devia ficar PARADO");
+  pararServo();
+  Serial.println("=== FIM DO TESTE ===");
+}
+
+// --- CANCELA --- só mexe o servo quando é preciso mudar
+void atualizarCancela(int livres) {
+  if (livres == 0 && !cancelaFechada) {
+    rodarCancela(true);
+    cancelaFechada = true;
+    Serial.println("Parque cheio -> cancela FECHADA");
+  }
+  else if (livres > 0 && cancelaFechada) {
+    rodarCancela(false);
+    cancelaFechada = false;
+    Serial.println("Ha lugares -> cancela ABERTA");
+  }
+}
+
+// --- LCD INVERTIDO --- desenho normal de cada letra (5 colunas x 8 linhas, 1 = ponto aceso)
+// Só estão aqui as letras que mudam quando se rodam 180°.
+// As que ficam iguais (espaço, S, I, H, O, N) usam a letra do próprio LCD.
+const byte LETRA_A[8]  = {0b01110, 0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0};
+const byte LETRA_C[8]  = {0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110, 0};
+const byte LETRA_D[8]  = {0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100, 0};
+const byte LETRA_E[8]  = {0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111, 0};
+const byte LETRA_K[8]  = {0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001, 0};
+const byte LETRA_M[8]  = {0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001, 0};
+const byte LETRA_T[8]  = {0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0};
+const byte LETRA_L[8]  = {0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111, 0};
+const byte LETRA_P[8]  = {0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000, 0};
+const byte LETRA_Q[8]  = {0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101, 0};
+const byte LETRA_R[8]  = {0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001, 0};
+const byte LETRA_U[8]  = {0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110, 0};
+const byte LETRA_V[8]  = {0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100, 0};
+const byte LETRA_1[8]  = {0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110, 0};
+const byte LETRA_2[8]  = {0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111, 0};
+const byte LETRA_3[8]  = {0b11111, 0b00010, 0b00100, 0b00010, 0b00001, 0b10001, 0b01110, 0};
+const byte LETRA_4[8]  = {0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010, 0};
+const byte LETRA_DOISPONTOS[8] = {0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b01100, 0b00000, 0};
+
+// --- LCD INVERTIDO --- devolve o desenho normal de uma letra,
+// ou NULL se a letra fica igual quando se roda (usa-se a do LCD)
+const byte* desenhoNormal(char c) {
+  switch (c) {
+    case 'A': return LETRA_A;
+    case 'C': return LETRA_C;
+    case 'D': return LETRA_D;
+    case 'E': return LETRA_E;
+    case 'K': return LETRA_K;
+    case 'M': return LETRA_M;
+    case 'T': return LETRA_T;
+    case 'L': return LETRA_L;
+    case 'P': return LETRA_P;
+    case 'Q': return LETRA_Q;
+    case 'R': return LETRA_R;
+    case 'U': return LETRA_U;
+    case 'V': return LETRA_V;
+    case '1': return LETRA_1;
+    case '2': return LETRA_2;
+    case '3': return LETRA_3;
+    case '4': return LETRA_4;
+    case ':': return LETRA_DOISPONTOS;
+    default:  return NULL;
+  }
+}
+
+// --- LCD INVERTIDO --- roda um desenho 180°:
+// a linha 6 passa a ser a 0, a 5 passa a 1, ... e cada linha fica espelhada (bits ao contrário).
+// A linha 7 (a de baixo) fica vazia, como nas letras do próprio LCD, para ficarem alinhadas.
+void rodar180(const byte normal[8], byte rodado[8]) {
+  rodado[7] = 0;
+  for (int linha = 0; linha < 7; linha++) {
+    byte original = normal[6 - linha];
+    byte espelhado = 0;
+    for (int bit = 0; bit < 5; bit++) {
+      if (original & (1 << bit)) {
+        espelhado |= (1 << (4 - bit));
+      }
+    }
+    rodado[linha] = espelhado;
+  }
+}
+
+// --- LCD INVERTIDO --- escreve duas linhas (como as vemos) com o LCD de pernas para o ar
+void mostrarInvertido(const char* cima, const char* baixo) {
+  const char* textos[2] = {cima, baixo};
+  char letrasCriadas[8];   // que letra está em cada uma das 8 posições próprias do LCD
+  int numLetras = 0;
+
+  // 1) cria as letras rodadas que estes textos precisam (no máximo 8)
+  for (int t = 0; t < 2; t++) {
+    for (int i = 0; textos[t][i] != '\0'; i++) {
+      char c = textos[t][i];
+      const byte* desenho = desenhoNormal(c);
+      if (desenho == NULL) continue;   // letra simétrica, não precisa
+
+      bool jaExiste = false;
+      for (int k = 0; k < numLetras; k++) {
+        if (letrasCriadas[k] == c) jaExiste = true;
+      }
+      if (!jaExiste && numLetras < 8) {
+        byte rodado[8];
+        rodar180(desenho, rodado);
+        lcd.createChar(numLetras, rodado);
+        letrasCriadas[numLetras] = c;
+        numLetras++;
+      }
+    }
+  }
+
+  // 2) escreve: a linha de cima (vista) vai para a linha 1 do LCD,
+  //    e a letra da esquerda (vista) vai para a coluna 15
+  lcd.clear();
+  for (int t = 0; t < 2; t++) {
+    int linhaLCD = 1 - t;
+    for (int i = 0; textos[t][i] != '\0' && i < 16; i++) {
+      char c = textos[t][i];
+      lcd.setCursor(15 - i, linhaLCD);
+
+      int posicao = -1;
+      for (int k = 0; k < numLetras; k++) {
+        if (letrasCriadas[k] == c) posicao = k;
+      }
+      if (posicao >= 0) {
+        lcd.write((uint8_t)posicao);   // letra rodada criada por nós
+      } else {
+        lcd.print(c);                  // letra que fica igual rodada
+      }
+    }
+  }
+}
+
+// --- LCD INVERTIDO --- desenha o ecrã que está a ser mostrado agora
+// (os espaços no início servem para centrar o texto nas 16 colunas)
+// Cada ecrã tem de caber nas 8 letras próprias do LCD
+void desenharEcraInvertido() {
+  if (ecraTitulo) {
+    mostrarInvertido("   SMARTPARK", "");
+  }
+  else if (ultimosLivres <= 0) {
+    mostrarInvertido("     PARQUE", "     CHEIO");
+  }
+  else {
+    char linha2[] = "     X DE 4";
+    linha2[5] = '0' + ultimosLivres;
+    linha2[10] = '0' + NUM_LUGARES;
+    mostrarInvertido("    LIVRES:", linha2);
+  }
+}
+
 // atualiza o LCD só quando o número de lugares livres muda
 void atualizarLCD(int livres) {
   if (livres == ultimosLivres) return;
   ultimosLivres = livres;
+
+  // --- LCD INVERTIDO --- quando os lugares mudam, mostra logo os lugares livres
+  if (LCD_INVERTIDO) {
+    ecraTitulo = false;
+    ultimaTrocaEcra = millis();
+    desenharEcraInvertido();
+    return;
+  }
 
   lcd.clear();
   lcd.setCursor(0, 0);
@@ -343,6 +639,7 @@ void mostrarEstado() {
   Serial.println(NUM_LUGARES);
 
   atualizarLCD(livres);   // mostra no LCD
+  atualizarCancela(livres);   // fecha ou abre a cancela
 }
 
 // --- PLACA B --- envia o estado dos 4 lugares numa linha, ex: "1001"
@@ -435,16 +732,28 @@ void setup() {
   // --- PLACA B --- UART1 só para enviar: RX = -1 (não usado), TX = GPIO 5
   Serial1.begin(9600, SERIAL_8N1, -1, UART_TX_B);
 
+  // --- CANCELA --- sinal PWM de 50 Hz com 14 bits no pino do servo; começa parado
+  ledcAttach(PINO_SERVO, 50, 14);
+  pararServo();
+  if (TESTE_SERVO) {
+    delay(1000);   // dá tempo de abrir o Serial Monitor
+    testarServo();
+  }
+
   // primeiro dizemos ao ESP32 em que pinos está o I2C, só depois iniciamos o LCD
   Wire.begin(LCD_SDA, LCD_SCL);
   lcd.init();
   lcd.backlight();        // liga a luz de fundo
 
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print("SmartPark");
-  lcd.setCursor(0, 1);
-  lcd.print("A iniciar");
+  if (LCD_INVERTIDO) {
+    mostrarInvertido("   SMARTPARK", "   A INICIAR");
+  } else {
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("SmartPark");
+    lcd.setCursor(0, 1);
+    lcd.print("A iniciar");
+  }
 
   for (int i = 0; i < NUM_LUGARES; i++) {
     pinMode(trigPins[i], OUTPUT);
@@ -477,6 +786,9 @@ void loop() {
   // --- WEB --- atende o telemóvel (tem de correr muitas vezes, por isso nada de delay() grandes)
   server.handleClient();
 
+  // --- CANCELA --- f / a escritos no Serial Monitor mexem a cancela 1 passinho
+  comandosServo();
+
   // mede um sensor de cada vez, de 70 em 70 ms
   if (millis() - ultimaLeitura >= 70) {
     ultimaLeitura = millis();
@@ -487,11 +799,19 @@ void loop() {
     // --- WEB --- guarda como estava o lugar antes desta medição
     bool estavaOcupado = ocupado[sensorAtual];
 
-    // -1 (sem eco) quer dizer que não há nada perto, logo está livre
-    if (d != -1 && d < DIST_OCUPADO) {
-      ocupado[sensorAtual] = true;
+    // -1 (sem eco) quer dizer que não há nada perto, logo parece livre
+    bool pareceOcupado = (d != -1 && d < DIST_OCUPADO);
+
+    // filtro: só muda o estado do lugar depois de LEITURAS_PARA_MUDAR medições
+    // seguidas a dizer o contrário (assim uma leitura estranha não faz o lugar oscilar)
+    if (pareceOcupado != ocupado[sensorAtual]) {
+      contagem[sensorAtual]++;
+      if (contagem[sensorAtual] >= LEITURAS_PARA_MUDAR) {
+        ocupado[sensorAtual] = pareceOcupado;
+        contagem[sensorAtual] = 0;
+      }
     } else {
-      ocupado[sensorAtual] = false;
+      contagem[sensorAtual] = 0;   // a medição concorda com o estado: recomeça a contar
     }
 
     // --- WEB --- se o lugar passou agora de livre para ocupado, começa a contar o tempo
@@ -506,6 +826,13 @@ void loop() {
       sensorAtual = 0;
       mostrarEstado();
     }
+  }
+
+  // --- LCD INVERTIDO --- de TEMPO_ECRA em TEMPO_ECRA alterna entre "SMARTPARK" e os lugares
+  if (LCD_INVERTIDO && ultimosLivres >= 0 && millis() - ultimaTrocaEcra >= TEMPO_ECRA) {
+    ultimaTrocaEcra = millis();
+    ecraTitulo = !ecraTitulo;
+    desenharEcraInvertido();
   }
 
   // --- PLACA B --- de 500 em 500 ms envia o estado dos lugares para a placa B
