@@ -42,8 +42,8 @@ const int LED_G[NUM_LUGARES] = {5, 19, 22, 32};
 
 // candeeiros sem transístor: 6 LEDs brancos, 2 em cada pino
 // cada LED com a sua resistência (100 ohm) para o GND
-#define NUM_PINOS_LUZES 3
-const int PINOS_LUZES[NUM_PINOS_LUZES] = {33, 15, 2};
+#define NUM_PINOS_LUZES 2
+const int PINOS_LUZES[NUM_PINOS_LUZES] = {15, 2};
 
 bool escuro = false;
 unsigned long ultimaLeituraLDR = 0;
