@@ -52,7 +52,7 @@ As duas placas comunicam por **UART** (comunicação série): a A envia, de 500 
 ## Material
 
 - 2 placas ESP32 (ESP32-C6-DevKitC-1 e ESP32-DevKitC V4) + cabos USB
-- 4 × sensor ultrassónico HC-SR04 (cada ECHO com um divisor de tensão, porque sai a 5 V e o ESP32 só aguenta 3,3 V)
+- 4 × sensor ultrassónico HC-SR04 
 - LCD 16x2 Keyestudio LCM1602 com módulo I2C
 - Ecrã TFT 160x128 (controlador ST7735)
 - Servo de rotação contínua (360°) para a cancela
