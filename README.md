@@ -4,7 +4,7 @@ Projeto Integrador da unidade curricular **Projeto I** (LEEC, DEEC – Universid
 
 | | |
 |---|---|
-| **Autores** | Miguel Silva (2025213381) e Joaquim Nunes |
+| **Autores** | Miguel Silva (2025213381) e Joaquim Nunes (2025217098) |
 | **Versão** | 1.0 – versão final (duas placas ESP32) |
 | **Data** | 15/12/2026 |
 
